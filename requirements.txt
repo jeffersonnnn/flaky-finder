@@ -1,0 +1,2 @@
+# Runtime dependency: flaky-finder drives pytest as a subprocess
+pytest>=7.0

@@ -23,4 +23,4 @@ classifiers = [
 flaky-finder = "flaky_finder:main"
 
 [tool.setuptools]
-py-modules = ["flaky_finder"]
+py-modules = ["flaky_finder", "models"]

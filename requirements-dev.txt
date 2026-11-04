@@ -1,0 +1,6 @@
+# Development dependencies for flaky-finder
+-r requirements.txt
+pytest-cov>=4.0
+pytest-randomly>=3.12
+ruff>=0.1.0
+mypy>=1.0

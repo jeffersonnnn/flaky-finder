@@ -1,2 +1,3 @@
-# Runtime dependency: flaky-finder drives pytest as a subprocess
+# Runtime dependencies for flaky-finder
+# JUnit XML parsing uses the standard library (xml.etree.ElementTree).
 pytest>=7.0

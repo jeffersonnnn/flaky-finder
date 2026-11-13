@@ -1,60 +1,81 @@
 import pytest
 
-from scoring import TestStats, aggregate, flakiness_score, rank
+from scoring import (
+    TestStats,
+    aggregate,
+    compute_scores,
+    flakiness_score,
+    rank,
+)
 
 
-def test_score_is_zero_for_stable_tests():
-    assert flakiness_score(5, 0) == 0.0
-    assert flakiness_score(0, 5) == 0.0
-    assert flakiness_score(0, 0) == 0.0
+@pytest.mark.parametrize(
+    "passes, failures, expected",
+    [
+        (0, 0, 0.0),
+        (10, 0, 0.0),
+        (0, 10, 0.0),
+        (5, 5, 1.0),
+        (3, 1, 0.5),
+    ],
+)
+def test_flakiness_score(passes, failures, expected):
+    assert flakiness_score(passes, failures) == pytest.approx(expected)
 
 
-def test_score_peaks_at_even_split():
-    assert flakiness_score(5, 5) == pytest.approx(1.0)
-    assert flakiness_score(9, 1) == pytest.approx(0.2)
-
-
-def test_score_rejects_negative_counts():
+def test_flakiness_score_rejects_negative():
     with pytest.raises(ValueError):
         flakiness_score(-1, 2)
 
 
-def test_aggregate_counts_outcomes_and_ignores_skips():
+def test_aggregate_counts_outcomes():
     runs = [
-        {"a::test_one": "passed", "a::test_two": "skipped"},
-        {"a::test_one": "failed", "a::test_two": "passed"},
-        {"a::test_one": "error", "a::test_two": "passed"},
+        {"a": "passed", "b": "failed", "c": "skipped"},
+        {"a": "passed", "b": "passed", "c": "skipped"},
+        {"a": "error", "b": "passed"},
     ]
     stats = aggregate(runs)
 
-    one = stats["a::test_one"]
-    assert (one.passes, one.failures, one.skips) == (1, 2, 0)
-    assert one.is_flaky
-
-    two = stats["a::test_two"]
-    assert (two.passes, two.failures, two.skips) == (2, 0, 1)
-    assert not two.is_flaky
-    assert two.pass_rate == 1.0
+    assert (stats["a"].passes, stats["a"].failures) == (2, 1)
+    assert (stats["b"].passes, stats["b"].failures) == (2, 1)
+    assert stats["c"].skips == 2
+    assert stats["c"].executed == 0
+    assert not stats["c"].is_flaky
 
 
 def test_record_rejects_unknown_outcome():
-    stats = TestStats(test_id="x")
+    stats = TestStats("t")
     with pytest.raises(ValueError):
-        stats.record("exploded")
+        stats.record("xpassed-ish")
+
+
+def test_pass_rate():
+    stats = TestStats("t", passes=3, failures=1)
+    assert stats.pass_rate == pytest.approx(0.75)
+    assert TestStats("empty").pass_rate == 0.0
 
 
 def test_rank_orders_by_score_then_failures_then_id():
-    runs = [
-        {"b": "passed", "a": "passed", "c": "passed", "d": "passed"},
-        {"b": "failed", "a": "failed", "c": "passed", "d": "passed"},
-        {"b": "passed", "a": "passed", "c": "passed", "d": "passed"},
-        {"b": "failed", "a": "failed", "c": "failed", "d": "passed"},
+    stats = [
+        TestStats("stable", passes=10),
+        TestStats("z_half", passes=2, failures=2),
+        TestStats("a_half", passes=2, failures=2),
+        TestStats("big_half", passes=5, failures=5),
+        TestStats("mild", passes=9, failures=1),
     ]
-    ranked = rank(aggregate(runs))
-    assert [s.test_id for s in ranked] == ["a", "b", "c"]
+    ordered = [s.test_id for s in rank(stats)]
+    assert ordered == ["big_half", "a_half", "z_half", "mild", "stable"]
 
 
-def test_rank_can_include_stable_tests():
-    runs = [{"a": "passed"}, {"a": "passed"}]
-    assert rank(aggregate(runs)) == []
-    assert [s.test_id for s in rank(aggregate(runs), only_flaky=False)] == ["a"]
+def test_rank_only_flaky_filters_stable_tests():
+    stats = [
+        TestStats("stable", passes=4),
+        TestStats("broken", failures=4),
+        TestStats("flaky", passes=1, failures=3),
+    ]
+    assert [s.test_id for s in rank(stats, only_flaky=True)] == ["flaky"]
+
+
+def test_compute_scores_wrapper():
+    runs = [{"a": "passed", "b": "passed"}, {"a": "failed", "b": "passed"}]
+    assert compute_scores(runs) == {"a": pytest.approx(1.0), "b": 0.0}

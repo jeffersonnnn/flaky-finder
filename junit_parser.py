@@ -1,91 +1,82 @@
-"""Parsing of JUnit XML reports produced by `pytest --junitxml`."""
+"""Parse JUnit XML reports produced by pytest into per-test outcomes."""
 
 from __future__ import annotations
 
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Iterable, List, Optional, Union
+from typing import Dict, Iterable, Union
 
-from models import Outcome, TestCaseResult
+PASSED = "passed"
+FAILED = "failed"
+ERROR = "error"
+SKIPPED = "skipped"
+
+# Higher value wins when the same test id appears more than once in a report
+# (e.g. pytest emitting a separate entry for a teardown error).
+_SEVERITY = {PASSED: 0, SKIPPED: 1, ERROR: 2, FAILED: 3}
 
 
 class JUnitParseError(Exception):
-    """Raised when a JUnit XML report cannot be read or understood."""
+    """Raised when a JUnit XML report cannot be parsed."""
 
 
-def _build_nodeid(classname: str, name: str) -> str:
-    """Build a stable identifier for a test case.
-
-    pytest writes classname as a dotted path (e.g. ``tests.test_api.TestUser``)
-    and name as the test function name, including any parametrization.
-    """
-    if not classname:
-        return name
-    return f"{classname}::{name}"
-
-
-def _extract_message(element: ET.Element) -> Optional[str]:
-    message = element.get("message")
-    if message:
-        return message.strip()
-    if element.text:
-        first_line = element.text.strip().splitlines()
-        return first_line[0] if first_line else None
-    return None
-
-
-def _parse_testcase(case: ET.Element) -> TestCaseResult:
-    name = case.get("name")
+def _test_id(case: ET.Element) -> str:
+    classname = (case.get("classname") or "").strip()
+    name = (case.get("name") or "").strip()
     if not name:
         raise JUnitParseError("testcase element is missing a 'name' attribute")
+    return f"{classname}::{name}" if classname else name
 
-    nodeid = _build_nodeid(case.get("classname", ""), name)
 
-    try:
-        duration = float(case.get("time", "0") or 0)
-    except ValueError:
-        duration = 0.0
+def _outcome(case: ET.Element) -> str:
+    """Determine the outcome of a single testcase element.
 
-    outcome = Outcome.PASSED
-    message: Optional[str] = None
-
-    for child in case:
-        if child.tag == "failure":
-            outcome = Outcome.FAILED
-            message = _extract_message(child)
-            break
-        if child.tag == "error":
-            outcome = Outcome.ERROR
-            message = _extract_message(child)
-            break
-        if child.tag == "skipped":
-            outcome = Outcome.SKIPPED
-            message = _extract_message(child)
-
-    return TestCaseResult(
-        nodeid=nodeid, outcome=outcome, duration=duration, message=message
-    )
+    Previously any testcase without a <failure> child was reported as
+    passed, which silently hid <error> and <skipped> results.
+    """
+    tags = {child.tag for child in case}
+    if "failure" in tags:
+        return FAILED
+    if "error" in tags:
+        return ERROR
+    if "skipped" in tags:
+        return SKIPPED
+    return PASSED
 
 
 def _iter_testcases(root: ET.Element) -> Iterable[ET.Element]:
-    if root.tag == "testsuites":
-        for suite in root.findall("testsuite"):
-            yield from suite.iter("testcase")
-    elif root.tag == "testsuite":
-        yield from root.iter("testcase")
-    else:
+    # pytest >= 5.1 wraps suites in a <testsuites> root element, while older
+    # versions emit a bare <testsuite>. iter() covers both layouts.
+    if root.tag not in ("testsuites", "testsuite"):
         raise JUnitParseError(f"unexpected root element <{root.tag}>")
+    return root.iter("testcase")
 
 
-def parse_junit_xml(path: Union[str, Path]) -> List[TestCaseResult]:
-    """Parse a JUnit XML file and return the results for each test case."""
-    path = Path(path)
-    if not path.is_file():
-        raise JUnitParseError(f"JUnit report not found: {path}")
+def _parse_root(root: ET.Element) -> Dict[str, str]:
+    results: Dict[str, str] = {}
+    for case in _iter_testcases(root):
+        test_id = _test_id(case)
+        outcome = _outcome(case)
+        previous = results.get(test_id)
+        if previous is None or _SEVERITY[outcome] > _SEVERITY[previous]:
+            results[test_id] = outcome
+    return results
 
+
+def parse_junit_string(xml_text: str) -> Dict[str, str]:
+    """Parse JUnit XML text and return a mapping of test id to outcome."""
+    if not xml_text.strip():
+        raise JUnitParseError("JUnit report is empty")
     try:
-        tree = ET.parse(path)
+        root = ET.fromstring(xml_text)
     except ET.ParseError as exc:
-        raise JUnitParseError(f"malformed JUnit XML in {path}: {exc}") from exc
+        raise JUnitParseError(f"invalid JUnit XML: {exc}") from exc
+    return _parse_root(root)
 
-    return [_parse_testcase(case) for case in _iter_testcases(tree.getroot())]
+
+def parse_junit_xml(path: Union[str, Path]) -> Dict[str, str]:
+    """Parse a JUnit XML file and return a mapping of test id to outcome."""
+    report = Path(path)
+    if not report.is_file():
+        raise JUnitParseError(f"JUnit report not found: {report}")
+    return parse_junit_string(report.read_text(encoding="utf-8"))

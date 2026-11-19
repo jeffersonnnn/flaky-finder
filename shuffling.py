@@ -1,51 +1,82 @@
-"""Deterministic test-order shuffling for exposing order-dependent failures.
+"""Deterministic test-order shuffling helpers.
 
-This module serves two roles:
+flaky-finder can shuffle the order in which pytest executes collected tests
+to expose order-dependent failures. Shuffling is driven by a base seed
+supplied on the command line. Each run derives its own seed from the base
+seed, so runs differ from one another but the whole session stays
+reproducible.
 
-1. Helpers used by the runner to build the extra pytest arguments and
-   environment needed to enable shuffling for a given run.
-2. A tiny pytest plugin, loaded via ``-p shuffling``, that reorders the
-   collected test items using a seed passed through an environment variable.
-
-Each run gets its own seed derived from a user-supplied base seed, so runs
-explore different orderings while the whole session stays reproducible.
+The seed is passed to the pytest subprocess through an environment
+variable. The pytest plugin hook below reads that variable and reorders the
+collected items.
 """
 
 from __future__ import annotations
 
 import os
 import random
-from typing import Dict, List, Mapping, MutableSequence, Optional, Tuple, TypeVar
-
-SEED_ENV_VAR = "FLAKY_FINDER_SHUFFLE_SEED"
-PLUGIN_MODULE = "shuffling"
-
-_MAX_SEED = 2**32
+from typing import Dict, List, Mapping, Optional, Sequence, TypeVar
 
 T = TypeVar("T")
 
+SEED_ENV_VAR = "FLAKY_FINDER_SEED"
 
-def derive_run_seed(base_seed: int, run_index: int) -> int:
-    """Return a reproducible per-run seed derived from ``base_seed``.
+# Keep derived seeds within an unsigned 32-bit range so they print nicely
+# and remain stable across platforms.
+_SEED_MODULUS = 2**32
+# Large prime stride used to spread per-run seeds apart.
+_RUN_STRIDE = 1_000_003
 
-    String seeding of :class:`random.Random` is hash-randomisation
-    independent, so the result is stable across interpreter invocations.
+
+def derive_run_seed(base_seed: Optional[int], run_index: int) -> Optional[int]:
+    """Return the seed for a given run, or ``None`` when shuffling is off.
+
+    ``0`` is a perfectly valid seed. Earlier versions used a truthiness
+    check here, which silently disabled shuffling when ``--seed 0`` was
+    passed. Only ``None`` means "no shuffling" now.
     """
+    if base_seed is None:
+        return None
     if run_index < 0:
         raise ValueError(f"run_index must be non-negative, got {run_index}")
-    rng = random.Random(f"flaky-finder:{base_seed}:{run_index}")
-    return rng.randrange(_MAX_SEED)
+    return (base_seed + run_index * _RUN_STRIDE) % _SEED_MODULUS
 
 
-def shuffle_items(items: MutableSequence[T], seed: int) -> None:
-    """Shuffle ``items`` in place using a deterministic RNG."""
-    random.Random(seed).shuffle(items)
+def shuffle_order(items: Sequence[T], seed: Optional[int]) -> List[T]:
+    """Return a shuffled copy of ``items`` using ``seed``.
+
+    When ``seed`` is ``None`` the original order is preserved. The input
+    sequence is never mutated.
+    """
+    ordered = list(items)
+    if seed is None:
+        return ordered
+    rng = random.Random(seed)
+    rng.shuffle(ordered)
+    return ordered
 
 
-def read_seed_from_env(environ: Optional[Mapping[str, str]] = None) -> Optional[int]:
-    """Read the shuffle seed from the environment, or ``None`` if unset."""
-    env = os.environ if environ is None else environ
-    raw = env.get(SEED_ENV_VAR)
+def shuffle_env(
+    seed: Optional[int], base_env: Optional[Mapping[str, str]] = None
+) -> Dict[str, str]:
+    """Build the environment for a pytest subprocess.
+
+    The seed variable is set whenever a seed is provided (including ``0``)
+    and removed otherwise, so a stale value inherited from the parent
+    environment cannot leak into an unshuffled run.
+    """
+    env = dict(base_env if base_env is not None else os.environ)
+    if seed is None:
+        env.pop(SEED_ENV_VAR, None)
+    else:
+        env[SEED_ENV_VAR] = str(seed)
+    return env
+
+
+def read_seed_from_env(env: Optional[Mapping[str, str]] = None) -> Optional[int]:
+    """Parse the shuffle seed from the environment, if present."""
+    source = env if env is not None else os.environ
+    raw = source.get(SEED_ENV_VAR)
     if raw is None or raw.strip() == "":
         return None
     try:
@@ -56,55 +87,9 @@ def read_seed_from_env(environ: Optional[Mapping[str, str]] = None) -> Optional[
         ) from exc
 
 
-def _plugin_dir() -> str:
-    return os.path.dirname(os.path.abspath(__file__))
-
-
-def build_shuffle_invocation(
-    base_seed: Optional[int],
-    run_index: int,
-    environ: Optional[Mapping[str, str]] = None,
-) -> Tuple[List[str], Dict[str, str]]:
-    """Build extra pytest args and the environment for a single run.
-
-    When ``base_seed`` is ``None`` shuffling is disabled: no extra args are
-    returned and any inherited seed variable is removed so a stray value in
-    the parent environment cannot silently reorder tests.
-    """
-    env: Dict[str, str] = dict(os.environ if environ is None else environ)
-
-    if base_seed is None:
-        env.pop(SEED_ENV_VAR, None)
-        return [], env
-
-    env[SEED_ENV_VAR] = str(derive_run_seed(base_seed, run_index))
-
-    # pytest imports ``-p`` plugins by module name, so make sure this
-    # module is importable from whatever directory pytest is run in.
-    plugin_dir = _plugin_dir()
-    existing = env.get("PYTHONPATH", "")
-    paths = [p for p in existing.split(os.pathsep) if p]
-    if plugin_dir not in paths:
-        paths.insert(0, plugin_dir)
-    env["PYTHONPATH"] = os.pathsep.join(paths)
-
-    return ["-p", PLUGIN_MODULE], env
-
-
-# ---------------------------------------------------------------------------
-# pytest plugin hooks
-# ---------------------------------------------------------------------------
-
-
-def pytest_report_header(config):  # pragma: no cover - exercised via pytest
-    seed = read_seed_from_env()
-    if seed is None:
-        return None
-    return f"flaky-finder shuffle seed: {seed}"
-
-
-def pytest_collection_modifyitems(session, config, items):
+def pytest_collection_modifyitems(session, config, items) -> None:  # pragma: no cover - exercised via subprocess
+    """pytest hook: reorder collected items when a seed is configured."""
     seed = read_seed_from_env()
     if seed is None:
         return
-    shuffle_items(items, seed)
+    items[:] = shuffle_order(items, seed)

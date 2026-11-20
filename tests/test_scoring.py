@@ -1,11 +1,10 @@
 import pytest
 
 from scoring import (
-    TestStats,
-    aggregate,
-    compute_scores,
+    ScoredTest,
     flakiness_score,
-    rank,
+    rank_tests,
+    score_test,
 )
 
 
@@ -16,66 +15,85 @@ from scoring import (
         (10, 0, 0.0),
         (0, 10, 0.0),
         (5, 5, 1.0),
-        (3, 1, 0.5),
+        (9, 1, 0.2),
+        (1, 3, 0.5),
     ],
 )
 def test_flakiness_score(passes, failures, expected):
     assert flakiness_score(passes, failures) == pytest.approx(expected)
 
 
-def test_flakiness_score_rejects_negative():
+def test_flakiness_score_rejects_negative_counts():
     with pytest.raises(ValueError):
         flakiness_score(-1, 2)
 
 
-def test_aggregate_counts_outcomes():
-    runs = [
-        {"a": "passed", "b": "failed", "c": "skipped"},
-        {"a": "passed", "b": "passed", "c": "skipped"},
-        {"a": "error", "b": "passed"},
-    ]
-    stats = aggregate(runs)
+def test_score_test_counts_errors_as_failures_and_ignores_skips():
+    result = score_test("t::a", ["passed", "error", "FAILED", "skipped"])
 
-    assert (stats["a"].passes, stats["a"].failures) == (2, 1)
-    assert (stats["b"].passes, stats["b"].failures) == (2, 1)
-    assert stats["c"].skips == 2
-    assert stats["c"].executed == 0
-    assert not stats["c"].is_flaky
+    assert result == ScoredTest("t::a", passes=1, failures=2, skips=1)
+    assert result.runs == 3
+    assert result.is_flaky
 
 
-def test_record_rejects_unknown_outcome():
-    stats = TestStats("t")
+def test_score_test_rejects_unknown_outcome():
     with pytest.raises(ValueError):
-        stats.record("xpassed-ish")
+        score_test("t::a", ["passed", "exploded"])
 
 
-def test_pass_rate():
-    stats = TestStats("t", passes=3, failures=1)
-    assert stats.pass_rate == pytest.approx(0.75)
-    assert TestStats("empty").pass_rate == 0.0
+def test_all_skipped_is_not_flaky():
+    result = score_test("t::skip", ["skipped", "skipped"])
+
+    assert result.score == 0.0
+    assert result.pass_rate == 0.0
+    assert not result.is_flaky
 
 
-def test_rank_orders_by_score_then_failures_then_id():
-    stats = [
-        TestStats("stable", passes=10),
-        TestStats("z_half", passes=2, failures=2),
-        TestStats("a_half", passes=2, failures=2),
-        TestStats("big_half", passes=5, failures=5),
-        TestStats("mild", passes=9, failures=1),
+def test_rank_tests_orders_by_score_then_failures_then_name():
+    outcomes = {
+        "t::stable": ["passed"] * 4,
+        "t::b": ["passed", "failed", "passed", "failed"],
+        "t::a": ["failed", "passed", "failed", "passed"],
+        "t::mostly_fails": ["failed", "failed", "failed", "passed"],
+        "t::mostly_passes": ["passed", "passed", "passed", "failed"],
+    }
+
+    ranked = [s.test_id for s in rank_tests(outcomes)]
+
+    assert ranked == [
+        "t::a",
+        "t::b",
+        "t::mostly_fails",
+        "t::mostly_passes",
+        "t::stable",
     ]
-    ordered = [s.test_id for s in rank(stats)]
-    assert ordered == ["big_half", "a_half", "z_half", "mild", "stable"]
 
 
-def test_rank_only_flaky_filters_stable_tests():
-    stats = [
-        TestStats("stable", passes=4),
-        TestStats("broken", failures=4),
-        TestStats("flaky", passes=1, failures=3),
-    ]
-    assert [s.test_id for s in rank(stats, only_flaky=True)] == ["flaky"]
+def test_rank_tests_filters_by_min_score():
+    outcomes = {
+        "t::stable": ["passed"] * 3,
+        "t::flaky": ["passed", "failed"],
+    }
+
+    ranked = rank_tests(outcomes, min_score=0.1)
+
+    assert [s.test_id for s in ranked] == ["t::flaky"]
 
 
-def test_compute_scores_wrapper():
-    runs = [{"a": "passed", "b": "passed"}, {"a": "failed", "b": "passed"}]
-    assert compute_scores(runs) == {"a": pytest.approx(1.0), "b": 0.0}
+def test_rank_tests_validates_min_score():
+    with pytest.raises(ValueError):
+        rank_tests({}, min_score=1.5)
+
+
+def test_to_dict_includes_derived_fields():
+    data = ScoredTest("t::x", passes=3, failures=1).to_dict()
+
+    assert data == {
+        "test_id": "t::x",
+        "passes": 3,
+        "failures": 1,
+        "skips": 0,
+        "runs": 4,
+        "pass_rate": 0.75,
+        "score": 0.5,
+    }

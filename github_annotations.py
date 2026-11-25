@@ -1,131 +1,149 @@
-"""Emit GitHub Actions workflow command annotations for flaky tests.
+"""Emit GitHub Actions workflow annotations for flaky tests.
 
-GitHub parses workflow commands of the form::
+GitHub Actions parses specially formatted lines written to stdout, for
+example::
 
-    ::warning file=path,line=1,title=Some title::message body
+    ::warning file=tests/test_x.py,title=Flaky test::message
 
-Property values must not contain raw ``%``, ``\\r``, ``\\n``, ``:`` or ``,``.
-Message bodies must not contain raw ``%``, ``\\r`` or ``\\n``. Pytest node IDs
-routinely contain ``::`` and parametrized IDs often contain ``,``. Before this
-fix those characters were written verbatim. GitHub then truncated the title or
-dropped the annotation entirely.
+This module converts flakiness results into such lines. Rendering is kept
+separate from emission, so the output can be tested without capturing
+stdout or depending on the environment.
 """
 
 from __future__ import annotations
 
 import os
 import sys
-from typing import Any, Iterable, Mapping, Optional, TextIO, Tuple
+from dataclasses import dataclass
+from typing import Any, Iterable, Iterator, Optional, Sequence, TextIO, Tuple
 
 VALID_LEVELS = ("notice", "warning", "error")
 
-
-def escape_data(value: str) -> str:
-    """Escape a string for use as a workflow command message body."""
-    return (
-        str(value)
-        .replace("%", "%25")
-        .replace("\r", "%0D")
-        .replace("\n", "%0A")
-    )
-
-
-def escape_property(value: str) -> str:
-    """Escape a string for use as a workflow command property value."""
-    return escape_data(value).replace(":", "%3A").replace(",", "%2C")
+# '%' must be escaped first so that later escapes are not double-encoded.
+_DATA_ESCAPES: Tuple[Tuple[str, str], ...] = (
+    ("%", "%25"),
+    ("\r", "%0D"),
+    ("\n", "%0A"),
+)
+_PROPERTY_ESCAPES: Tuple[Tuple[str, str], ...] = _DATA_ESCAPES + (
+    (":", "%3A"),
+    (",", "%2C"),
+)
 
 
-def format_annotation(
-    level: str,
-    message: str,
-    *,
-    file: Optional[str] = None,
-    line: Optional[int] = None,
-    title: Optional[str] = None,
-) -> str:
-    """Build a single workflow command line with proper escaping."""
-    if level not in VALID_LEVELS:
-        raise ValueError(
-            f"invalid annotation level {level!r}; expected one of {VALID_LEVELS}"
-        )
-
-    props = []
-    if file:
-        props.append(f"file={escape_property(file)}")
-    if line is not None:
-        props.append(f"line={int(line)}")
-    if title:
-        props.append(f"title={escape_property(title)}")
-
-    prop_str = (" " + ",".join(props)) if props else ""
-    return f"::{level}{prop_str}::{escape_data(message)}"
+def _apply_escapes(value: Any, table: Sequence[Tuple[str, str]]) -> str:
+    text = str(value)
+    for raw, encoded in table:
+        text = text.replace(raw, encoded)
+    return text
 
 
-def is_github_actions(env: Optional[Mapping[str, str]] = None) -> bool:
-    """Return True when running inside a GitHub Actions job."""
-    env = os.environ if env is None else env
-    return str(env.get("GITHUB_ACTIONS", "")).lower() == "true"
+def escape_data(value: Any) -> str:
+    """Escape the message part of a workflow command."""
+    return _apply_escapes(value, _DATA_ESCAPES)
 
 
-def nodeid_to_file(test_id: str) -> Optional[str]:
-    """Extract the file path from a pytest node ID, if it has one.
-
-    ``tests/test_a.py::TestX::test_y[1,2]`` -> ``tests/test_a.py``
-    """
-    if not test_id:
-        return None
-    path = test_id.split("::", 1)[0]
-    if path.endswith(".py"):
-        return path.replace("\\", "/")
-    return None
+def escape_property(value: Any) -> str:
+    """Escape a property value (file, title, ...) of a workflow command."""
+    return _apply_escapes(value, _PROPERTY_ESCAPES)
 
 
-def _get(obj: Any, *names: str, default: Any = None) -> Any:
+@dataclass(frozen=True)
+class Annotation:
+    """A single GitHub Actions annotation."""
+
+    message: str
+    level: str = "warning"
+    file: Optional[str] = None
+    line: Optional[int] = None
+    title: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if self.level not in VALID_LEVELS:
+            raise ValueError(
+                f"invalid annotation level {self.level!r}; "
+                f"expected one of {', '.join(VALID_LEVELS)}"
+            )
+
+    def render(self) -> str:
+        properties = []
+        if self.file:
+            properties.append(f"file={escape_property(self.file)}")
+        if self.line is not None:
+            properties.append(f"line={int(self.line)}")
+        if self.title:
+            properties.append(f"title={escape_property(self.title)}")
+        prop_text = " " + ",".join(properties) if properties else ""
+        return f"::{self.level}{prop_text}::{escape_data(self.message)}"
+
+
+def _first_attr(obj: Any, names: Iterable[str], default: Any = None) -> Any:
     for name in names:
-        if isinstance(obj, Mapping) and name in obj:
-            return obj[name]
-        if hasattr(obj, name):
-            return getattr(obj, name)
+        value = getattr(obj, name, None)
+        if value is not None:
+            return value
     return default
 
 
+def file_from_nodeid(nodeid: str) -> Optional[str]:
+    """Extract the file path from a pytest node id, if it has one."""
+    path = nodeid.split("::", 1)[0]
+    return path if path.endswith(".py") else None
+
+
 def _describe(result: Any) -> Tuple[str, float, int, int]:
-    test_id = str(_get(result, "test_id", "nodeid", "name", default="<unknown>"))
-    score = float(_get(result, "score", "flakiness", default=0.0) or 0.0)
-    passed = int(_get(result, "passed", "passes", default=0) or 0)
-    failed = int(_get(result, "failed", "failures", default=0) or 0)
-    return test_id, score, passed, failed
+    name = str(_first_attr(result, ("nodeid", "test_id", "name"), "<unknown>"))
+    score = float(_first_attr(result, ("score", "flakiness"), 0.0))
+    passed = int(_first_attr(result, ("passed", "passes"), 0))
+    failed = int(_first_attr(result, ("failed", "failures"), 0))
+    return name, score, passed, failed
+
+
+def annotations_for(
+    results: Iterable[Any],
+    threshold: float = 0.0,
+    level: str = "warning",
+) -> Iterator[Annotation]:
+    """Yield an annotation for every result whose score exceeds ``threshold``.
+
+    Results are duck-typed: any object exposing a node id (``nodeid`` or
+    ``name``), a ``score`` and ``passed``/``failed`` counts is accepted.
+    """
+    for result in results:
+        name, score, passed, failed = _describe(result)
+        if score <= 0 or score < threshold:
+            continue
+        total = passed + failed
+        message = (
+            f"{name} is flaky: passed {passed}/{total} runs "
+            f"(flakiness score {score:.2f})"
+        )
+        yield Annotation(
+            message=message,
+            level=level,
+            file=file_from_nodeid(name),
+            title="Flaky test",
+        )
+
+
+def is_github_actions(environ: Optional[dict] = None) -> bool:
+    env = os.environ if environ is None else environ
+    return env.get("GITHUB_ACTIONS", "").lower() == "true"
 
 
 def emit_annotations(
     results: Iterable[Any],
     threshold: float = 0.0,
-    stream: Optional[TextIO] = None,
     level: str = "warning",
+    stream: Optional[TextIO] = None,
 ) -> int:
-    """Write one annotation per flaky test whose score exceeds ``threshold``.
+    """Write annotations to ``stream`` (stdout by default).
 
     Returns the number of annotations written.
     """
     out = stream if stream is not None else sys.stdout
     count = 0
-    for result in results:
-        test_id, score, passed, failed = _describe(result)
-        if score <= threshold:
-            continue
-        total = passed + failed
-        message = (
-            f"Flaky test detected: {test_id}\n"
-            f"Flakiness score: {score:.2f} ({failed}/{total} runs failed)"
-        )
-        out.write(
-            format_annotation(
-                level,
-                message,
-                file=nodeid_to_file(test_id),
-                title=f"Flaky: {test_id}",
-            )
-            + "\n"
-        )
+    for annotation in annotations_for(results, threshold=threshold, level=level):
+        out.write(annotation.render() + "\n")
         count += 1
     return count

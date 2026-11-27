@@ -1,121 +1,147 @@
-"""Per-test duration statistics across repeated runs.
+"""Per-test duration statistics aggregated across repeated pytest runs.
 
-A test that always passes can still be a problem if its runtime swings
-wildly between runs: those tests often hide races, timeouts waiting to
-happen, or reliance on external resources. This module summarises the
-durations collected for each test over N runs and flags tests whose
-timing is unusually unstable, measured by the coefficient of variation
-(standard deviation divided by mean).
+Each run yields a collection of test results. We gather the wall-clock time
+reported for every test and summarise it so users can spot tests whose
+runtime is unstable. Timing variance often accompanies flakiness.
 """
 
 from __future__ import annotations
 
-import statistics
+import math
 from dataclasses import dataclass
-from typing import Iterable, List, Mapping, Sequence
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
-__all__ = [
-    "DurationStats",
-    "compute_duration_stats",
-    "find_timing_unstable",
-    "format_duration_table",
-]
+# Skipped tests report a duration of 0 (or close to it) in JUnit XML. Counting
+# them dragged the mean and median down and inflated the spread, so they are
+# excluded from the samples entirely.
+SKIPPED_OUTCOMES = frozenset({"skipped", "skip"})
+
+_ID_ATTRIBUTES = ("test_id", "nodeid", "name")
 
 
 @dataclass(frozen=True)
 class DurationStats:
-    """Aggregated timing information for a single test."""
+    """Summary statistics for a single test's durations."""
 
     test_id: str
-    runs: int
+    samples: int
     mean: float
-    stdev: float
+    median: float
     minimum: float
     maximum: float
-
-    @property
-    def cv(self) -> float:
-        """Coefficient of variation; 0.0 when the mean is zero."""
-        if self.mean <= 0:
-            return 0.0
-        return self.stdev / self.mean
+    stdev: float
 
     @property
     def spread(self) -> float:
-        """Difference between the slowest and fastest observed run."""
         return self.maximum - self.minimum
 
-
-def _stats_for(test_id: str, durations: Sequence[float]) -> DurationStats:
-    values = [float(d) for d in durations]
-    for value in values:
-        if value < 0:
-            raise ValueError(
-                f"negative duration {value!r} recorded for test {test_id!r}"
-            )
-    return DurationStats(
-        test_id=test_id,
-        runs=len(values),
-        mean=statistics.fmean(values),
-        stdev=statistics.pstdev(values),
-        minimum=min(values),
-        maximum=max(values),
-    )
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "test_id": self.test_id,
+            "samples": self.samples,
+            "mean": round(self.mean, 6),
+            "median": round(self.median, 6),
+            "min": round(self.minimum, 6),
+            "max": round(self.maximum, 6),
+            "stdev": round(self.stdev, 6),
+            "spread": round(self.spread, 6),
+        }
 
 
-def compute_duration_stats(
-    durations: Mapping[str, Sequence[float]],
-) -> List[DurationStats]:
-    """Compute timing statistics for every test with at least one duration.
+def _median(values: Sequence[float]) -> float:
+    """Return the median of ``values``.
 
-    Results are sorted from most to least timing-unstable (highest
-    coefficient of variation first), with ties broken by test id so the
-    output is deterministic.
+    Previously this returned ``ordered[n // 2]`` unconditionally, which picks
+    the upper-middle element for even-length inputs instead of averaging the
+    two middle values.
     """
-    stats = [
-        _stats_for(test_id, values)
-        for test_id, values in durations.items()
-        if len(values) > 0
-    ]
-    stats.sort(key=lambda s: (-s.cv, s.test_id))
+    if not values:
+        raise ValueError("median of empty sequence")
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
+def _stdev(values: Sequence[float], mean: float) -> float:
+    """Population standard deviation; zero for fewer than two samples."""
+    if len(values) < 2:
+        return 0.0
+    variance = sum((v - mean) ** 2 for v in values) / len(values)
+    return math.sqrt(variance)
+
+
+def _test_id(result: Any) -> Optional[str]:
+    for attr in _ID_ATTRIBUTES:
+        value = getattr(result, attr, None)
+        if value:
+            return str(value)
+    return None
+
+
+def _coerce_duration(raw: Any) -> Optional[float]:
+    if raw is None:
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(value) or math.isinf(value) or value < 0:
+        return None
+    return value
+
+
+def collect_durations(runs: Iterable[Iterable[Any]]) -> Dict[str, List[float]]:
+    """Gather valid duration samples per test across all runs.
+
+    Results without an identifier, skipped results, and results with a
+    missing or malformed duration are ignored rather than raising.
+    """
+    durations: Dict[str, List[float]] = {}
+    for run in runs:
+        for result in run:
+            outcome = str(getattr(result, "outcome", "") or "").lower()
+            if outcome in SKIPPED_OUTCOMES:
+                continue
+            test_id = _test_id(result)
+            if test_id is None:
+                continue
+            value = _coerce_duration(getattr(result, "duration", None))
+            if value is None:
+                continue
+            durations.setdefault(test_id, []).append(value)
+    return durations
+
+
+def summarize_durations(samples: Mapping[str, Sequence[float]]) -> List[DurationStats]:
+    """Compute statistics for every test with at least one sample.
+
+    Results are ordered by mean duration (slowest first), then test id for
+    deterministic output.
+    """
+    stats: List[DurationStats] = []
+    for test_id, values in samples.items():
+        if not values:
+            continue
+        mean = sum(values) / len(values)
+        stats.append(
+            DurationStats(
+                test_id=test_id,
+                samples=len(values),
+                mean=mean,
+                median=_median(values),
+                minimum=min(values),
+                maximum=max(values),
+                stdev=_stdev(values, mean),
+            )
+        )
+    stats.sort(key=lambda s: (-s.mean, s.test_id))
     return stats
 
 
-def find_timing_unstable(
-    stats: Iterable[DurationStats],
-    cv_threshold: float = 0.5,
-    min_runs: int = 2,
-) -> List[DurationStats]:
-    """Return the tests whose coefficient of variation meets the threshold.
-
-    Tests observed fewer than ``min_runs`` times are ignored, since a
-    variance computed from a single sample is meaningless.
-    """
-    if cv_threshold < 0:
-        raise ValueError("cv_threshold must be non-negative")
-    if min_runs < 1:
-        raise ValueError("min_runs must be at least 1")
-    return [s for s in stats if s.runs >= min_runs and s.cv >= cv_threshold]
-
-
-def format_duration_table(
-    stats: Sequence[DurationStats],
-    limit: int | None = None,
-) -> str:
-    """Render duration statistics as a plain-text table."""
-    if not stats:
-        return "No duration data collected."
-
-    rows = list(stats if limit is None else stats[: max(limit, 0)])
-    width = max([len("Test")] + [len(s.test_id) for s in rows])
-    header = (
-        f"{'Test':<{width}}  {'Runs':>4}  {'Mean(s)':>8}  "
-        f"{'Stdev(s)':>8}  {'Spread(s)':>9}  {'CV':>5}"
-    )
-    lines = [header, "-" * len(header)]
-    for s in rows:
-        lines.append(
-            f"{s.test_id:<{width}}  {s.runs:>4}  {s.mean:>8.3f}  "
-            f"{s.stdev:>8.3f}  {s.spread:>9.3f}  {s.cv:>5.2f}"
-        )
-    return "\n".join(lines)
+def slowest(stats: Sequence[DurationStats], limit: int = 10) -> List[DurationStats]:
+    """Return the ``limit`` slowest tests by mean duration."""
+    if limit <= 0:
+        return []
+    return sorted(stats, key=lambda s: (-s.mean, s.test_id))[:limit]

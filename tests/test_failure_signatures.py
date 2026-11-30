@@ -1,106 +1,92 @@
+import pytest
+
 from failure_signatures import (
-    NO_MESSAGE,
-    format_signatures,
-    group_by_test,
+    DEFAULT_MAX_LENGTH,
+    EMPTY_SIGNATURE,
     group_failures,
-    is_multimodal,
     normalize_message,
     signature_for,
 )
 
 
-def test_normalize_masks_addresses_and_numbers():
-    msg = "AssertionError: <Foo object at 0x7f3a2b> != 5"
-    assert normalize_message(msg) == "AssertionError: <Foo object at 0x<addr>> != <n>"
+def test_normalize_replaces_memory_addresses():
+    msg = "<Foo object at 0x7f3a2b1c> is not <Foo object at 0xdeadbeef>"
+    assert normalize_message(msg) == "<Foo object at 0x<addr>> is not <Foo object at 0x<addr>>"
 
 
-def test_normalize_masks_tmp_paths():
-    msg = "FileNotFoundError: /tmp/pytest-of-ci/pytest-3/test_a0/data.json missing"
-    assert normalize_message(msg) == "FileNotFoundError: <tmp> missing"
+def test_normalize_replaces_temp_paths_and_uuids():
+    msg = "missing /tmp/pytest-of-ci/pytest-3/data.json for 123e4567-e89b-12d3-a456-426614174000"
+    assert normalize_message(msg) == "missing <tmp> for <uuid>"
 
 
-def test_normalize_masks_timestamps_and_uuids():
-    msg = "job 123e4567-e89b-12d3-a456-426614174000 expired at 2024-01-02T03:04:05Z"
-    assert normalize_message(msg) == "job <uuid> expired at <ts>"
+def test_normalize_replaces_durations_and_line_numbers():
+    msg = "timed out after 1.53s at line 42"
+    assert normalize_message(msg) == "timed out after <duration> at line <n>"
 
 
 def test_normalize_collapses_whitespace():
-    assert normalize_message("  a\n\n   b\tc  ") == "a b c"
+    assert normalize_message("  a\n\n  b\tc  ") == "a b c"
 
 
-def test_normalize_handles_missing_message():
-    assert normalize_message(None) == NO_MESSAGE
-    assert normalize_message("   ") == NO_MESSAGE
+@pytest.mark.parametrize("message", [None, ""])
+def test_normalize_handles_empty(message):
+    assert normalize_message(message) == ""
 
 
-def test_normalize_does_not_mask_digits_inside_identifiers():
-    assert normalize_message("test_case2 failed") == "test_case2 failed"
+def test_normalize_truncates_with_ellipsis():
+    result = normalize_message("x" * (DEFAULT_MAX_LENGTH + 50))
+    assert len(result) == DEFAULT_MAX_LENGTH
+    assert result.endswith("...")
+
+
+def test_normalize_does_not_truncate_short_messages():
+    assert normalize_message("short", max_length=10) == "short"
+
+
+def test_normalize_rejects_tiny_max_length():
+    with pytest.raises(ValueError):
+        normalize_message("anything", max_length=2)
 
 
 def test_signature_is_stable_across_volatile_details():
-    a = signature_for("timeout after 3.2s at 0xdeadbeef")
-    b = signature_for("timeout after 4.9s at 0xcafef00d")
+    a = signature_for("AssertionError at 0x1234 after 20ms")
+    b = signature_for("AssertionError at 0xabcd after 950ms")
     assert a == b
-    assert len(a) == 10
+    assert len(a) == 12
 
 
-def test_signature_differs_for_different_errors():
-    assert signature_for("KeyError: 'a'") != signature_for("ValueError: bad")
+def test_signature_differs_for_different_messages():
+    assert signature_for("KeyError: 'a'") != signature_for("KeyError: 'b'")
 
 
-def test_group_failures_orders_by_count_then_first_run():
+@pytest.mark.parametrize("message", [None, "", "   "])
+def test_signature_for_empty_message(message):
+    assert signature_for(message) == EMPTY_SIGNATURE
+
+
+def test_group_failures_orders_by_size_and_dedupes():
     failures = [
-        (0, "ValueError: bad"),
-        (1, "timeout after 3s"),
-        (2, "timeout after 7s"),
-        (4, "KeyError: 'x'"),
+        ("test_b", "boom at 0x1"),
+        ("test_a", "boom at 0x2"),
+        ("test_a", "boom at 0x3"),
+        ("test_c", "other error"),
     ]
     groups = group_failures(failures)
-    assert [g.count for g in groups] == [2, 1, 1]
-    assert groups[0].runs == [1, 2]
-    assert groups[0].example == "timeout after 3s"
-    assert groups[1].normalized == "ValueError: bad"
-    assert groups[2].normalized == "KeyError: 'x'"
+
+    signatures = list(groups)
+    assert groups[signatures[0]] == ["test_a", "test_b"]
+    assert groups[signatures[1]] == ["test_c"]
 
 
-def test_group_failures_empty():
-    assert group_failures([]) == []
+def test_group_failures_is_independent_of_input_order():
+    failures = [
+        ("test_x", "one"),
+        ("test_y", "two"),
+        ("test_z", None),
+    ]
+    assert group_failures(failures) == group_failures(list(reversed(failures)))
+    assert list(group_failures(failures)) == list(group_failures(reversed(failures)))
 
 
-def test_group_by_test_skips_tests_without_failures():
-    result = group_by_test(
-        {
-            "tests/test_a.py::test_ok": [],
-            "tests/test_a.py::test_flaky": [(0, None), (3, "")],
-        }
-    )
-    assert list(result) == ["tests/test_a.py::test_flaky"]
-    groups = result["tests/test_a.py::test_flaky"]
-    assert len(groups) == 1
-    assert groups[0].example == NO_MESSAGE
-    assert groups[0].runs == [0, 3]
-
-
-def test_is_multimodal():
-    single = group_failures([(0, "boom 1"), (1, "boom 2")])
-    multi = group_failures([(0, "boom"), (1, "crash")])
-    assert not is_multimodal(single)
-    assert is_multimodal(multi)
-
-
-def test_format_signatures_marks_multimodal():
-    groups = group_failures([(0, "boom"), (1, "crash"), (2, "crash")])
-    text = format_signatures("t::x", groups)
-    lines = text.splitlines()
-    assert lines[0] == "t::x: 3 failure(s), 2 distinct mode(s) [multimodal]"
-    assert "x2 (runs: 1, 2)" in lines[1]
-    assert lines[2].strip() == "crash"
-
-
-def test_to_dict_round_trip_fields():
-    group = group_failures([(5, "oops 42")])[0]
-    data = group.to_dict()
-    assert data["count"] == 1
-    assert data["runs"] == [5]
-    assert data["normalized"] == "oops <n>"
-    assert data["example"] == "oops 42"
+def test_group_failures_empty_input():
+    assert group_failures([]) == {}

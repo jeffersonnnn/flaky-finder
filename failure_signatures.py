@@ -1,142 +1,105 @@
-"""Group test failures by a normalized message signature.
+"""Group failure messages into stable signatures.
 
-Flaky tests often fail with messages that differ only in incidental
-details: memory addresses, temporary directory names, timestamps or
-counters. Normalizing those details lets us cluster failures from
-different runs into distinct *failure modes*. A test with several
-modes usually has more than one source of nondeterminism.
+Flaky tests often fail with messages that differ only in incidental details
+such as memory addresses, temporary paths, UUIDs or timings. Normalizing
+those details lets flaky-finder cluster failures that likely share a root
+cause, which makes the report far easier to scan.
 """
 
 from __future__ import annotations
 
 import hashlib
 import re
-from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Mapping, Optional, Tuple
+from collections import defaultdict
+from typing import Iterable, Optional, Tuple
 
-NO_MESSAGE = "<no message>"
-MAX_NORMALIZED_LENGTH = 500
-SIGNATURE_LENGTH = 10
+__all__ = [
+    "DEFAULT_MAX_LENGTH",
+    "EMPTY_SIGNATURE",
+    "normalize_message",
+    "signature_for",
+    "group_failures",
+]
 
-# Order matters: specific patterns must run before the generic number mask.
-_SUBSTITUTIONS: Tuple[Tuple[re.Pattern, str], ...] = (
-    (re.compile(r"(?:/tmp|/private/var/folders|/var/folders)/\S+"), "<tmp>"),
+DEFAULT_MAX_LENGTH = 200
+EMPTY_SIGNATURE = "no-message"
+
+_ELLIPSIS = "..."
+_SIGNATURE_LENGTH = 12
+
+# Order matters: more specific patterns must run before generic ones.
+_SUBSTITUTIONS: Tuple[Tuple["re.Pattern[str]", str], ...] = (
+    (re.compile(r"0x[0-9a-fA-F]+"), "0x<addr>"),
     (
         re.compile(
-            r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}"
-            r"-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+            r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+            r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
         ),
         "<uuid>",
     ),
+    (re.compile(r"(?:/private)?(?:/tmp|/var/folders)/\S+"), "<tmp>"),
+    (re.compile(r"[A-Za-z]:\\\S*?\\Temp\\\S+", re.IGNORECASE), "<tmp>"),
     (
-        re.compile(
-            r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?"
-            r"(?:Z|[+-]\d{2}:?\d{2})?"
-        ),
-        "<ts>",
+        re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|seconds)\b"),
+        "<duration>",
     ),
-    (re.compile(r"0x[0-9a-fA-F]+"), "0x<addr>"),
-    (re.compile(r"\b\d+(?:\.\d+)?\b"), "<n>"),
-    (re.compile(r"\s+"), " "),
+    (re.compile(r"\bline \d+\b"), "line <n>"),
 )
+_WHITESPACE = re.compile(r"\s+")
 
 
-def normalize_message(message: Optional[str]) -> str:
-    """Return ``message`` with volatile details masked out."""
-    if message is None or not message.strip():
-        return NO_MESSAGE
-    normalized = message
+def normalize_message(
+    message: Optional[str], max_length: int = DEFAULT_MAX_LENGTH
+) -> str:
+    """Return ``message`` with volatile details replaced by placeholders.
+
+    Whitespace (including newlines) is collapsed to single spaces and the
+    result is truncated to ``max_length`` characters, ending with an
+    ellipsis when truncation occurs.
+    """
+    if max_length < len(_ELLIPSIS):
+        raise ValueError(
+            f"max_length must be at least {len(_ELLIPSIS)}, got {max_length}"
+        )
+    if not message:
+        return ""
+
+    text = message
     for pattern, replacement in _SUBSTITUTIONS:
-        normalized = pattern.sub(replacement, normalized)
-    normalized = normalized.strip()
-    if len(normalized) > MAX_NORMALIZED_LENGTH:
-        normalized = normalized[:MAX_NORMALIZED_LENGTH]
-    return normalized
+        text = pattern.sub(replacement, text)
+    text = _WHITESPACE.sub(" ", text).strip()
+
+    if len(text) > max_length:
+        cut = max_length - len(_ELLIPSIS)
+        text = text[:cut].rstrip() + _ELLIPSIS
+    return text
 
 
 def signature_for(message: Optional[str]) -> str:
-    """Return a short, stable hash identifying the failure mode."""
+    """Return a short, stable identifier for a failure message.
+
+    Messages that normalize to the same text share a signature. Empty or
+    missing messages map to :data:`EMPTY_SIGNATURE`.
+    """
     normalized = normalize_message(message)
+    if not normalized:
+        return EMPTY_SIGNATURE
     digest = hashlib.sha1(normalized.encode("utf-8")).hexdigest()
-    return digest[:SIGNATURE_LENGTH]
-
-
-@dataclass
-class FailureSignature:
-    """A cluster of failures that share the same normalized message."""
-
-    signature: str
-    normalized: str
-    example: str
-    runs: List[int] = field(default_factory=list)
-
-    @property
-    def count(self) -> int:
-        return len(self.runs)
-
-    def to_dict(self) -> Dict[str, object]:
-        return {
-            "signature": self.signature,
-            "normalized": self.normalized,
-            "example": self.example,
-            "count": self.count,
-            "runs": list(self.runs),
-        }
+    return digest[:_SIGNATURE_LENGTH]
 
 
 def group_failures(
-    failures: Iterable[Tuple[int, Optional[str]]],
-) -> List[FailureSignature]:
-    """Cluster ``(run_index, message)`` pairs by failure signature.
+    failures: Iterable[Tuple[str, Optional[str]]],
+) -> "dict[str, list[str]]":
+    """Group ``(test_id, message)`` pairs by failure signature.
 
-    Groups are ordered by descending frequency, ties broken by the run
-    in which the failure mode was first observed.
+    Each group lists unique test ids in sorted order. Groups are ordered by
+    size (largest first) and then by signature, so the output is
+    deterministic regardless of input order.
     """
-    groups: Dict[str, FailureSignature] = {}
-    for run_index, message in failures:
-        normalized = normalize_message(message)
-        sig = signature_for(message)
-        group = groups.get(sig)
-        if group is None:
-            example = message if message and message.strip() else NO_MESSAGE
-            group = FailureSignature(
-                signature=sig, normalized=normalized, example=example
-            )
-            groups[sig] = group
-        group.runs.append(run_index)
+    buckets: "defaultdict[str, set[str]]" = defaultdict(set)
+    for test_id, message in failures:
+        buckets[signature_for(message)].add(test_id)
 
-    for group in groups.values():
-        group.runs.sort()
-
-    return sorted(groups.values(), key=lambda g: (-g.count, g.runs[0]))
-
-
-def group_by_test(
-    failures_by_test: Mapping[str, Iterable[Tuple[int, Optional[str]]]],
-) -> Dict[str, List[FailureSignature]]:
-    """Apply :func:`group_failures` to each test, skipping tests without failures."""
-    result: Dict[str, List[FailureSignature]] = {}
-    for test_id, failures in failures_by_test.items():
-        groups = group_failures(failures)
-        if groups:
-            result[test_id] = groups
-    return result
-
-
-def is_multimodal(groups: List[FailureSignature]) -> bool:
-    """True when a test failed in more than one distinct way."""
-    return len(groups) > 1
-
-
-def format_signatures(test_id: str, groups: List[FailureSignature]) -> str:
-    """Render a plain-text block describing a test's failure modes."""
-    total = sum(g.count for g in groups)
-    header = f"{test_id}: {total} failure(s), {len(groups)} distinct mode(s)"
-    if is_multimodal(groups):
-        header += " [multimodal]"
-    lines = [header]
-    for group in groups:
-        runs = ", ".join(str(r) for r in group.runs)
-        lines.append(f"  [{group.signature}] x{group.count} (runs: {runs})")
-        lines.append(f"      {group.normalized}")
-    return "\n".join(lines)
+    ordered = sorted(buckets.items(), key=lambda item: (-len(item[1]), item[0]))
+    return {signature: sorted(test_ids) for signature, test_ids in ordered}

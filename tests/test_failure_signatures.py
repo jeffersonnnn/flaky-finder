@@ -1,68 +1,78 @@
-import pytest
-
 from failure_signatures import (
-    EMPTY_MESSAGE_PLACEHOLDER,
+    FailureGroup,
+    compute_signature,
+    format_groups,
     group_failures,
-    normalize_message,
-    signature_for,
+    normalize_failure_message,
 )
 
 
+def test_normalize_empty_message():
+    assert normalize_failure_message(None) == ""
+    assert normalize_failure_message("") == ""
+
+
 def test_normalize_replaces_addresses_and_numbers():
-    message = "<Foo object at 0x7f3a2b> took 1.25s on port 8080"
-    assert normalize_message(message) == "<Foo object at <addr>> took <n>s on port <n>"
+    msg = "AssertionError: <Obj at 0x7f3a2b1c> expected 42 got 17"
+    assert normalize_failure_message(msg) == (
+        "AssertionError: <Obj at <ADDR>> expected <NUM> got <NUM>"
+    )
 
 
-def test_normalize_replaces_uuids_before_numbers():
-    message = "job 123e4567-e89b-12d3-a456-426614174000 failed"
-    assert normalize_message(message) == "job <uuid> failed"
+def test_uuid_and_timestamp_normalized_before_numbers():
+    msg = "id 123e4567-e89b-12d3-a456-426614174000 at 2024-03-01T12:30:45.123Z"
+    assert normalize_failure_message(msg) == "id <UUID> at <TIMESTAMP>"
 
 
-def test_normalize_replaces_temp_paths():
-    message = "missing /tmp/pytest-of-ci/pytest-3/data.json"
-    assert normalize_message(message) == "missing <tmp>"
+def test_paths_keep_file_name():
+    msg = "FileNotFoundError: /tmp/pytest-of-ci/pytest-7/data.json"
+    assert normalize_failure_message(msg) == "FileNotFoundError: data.json"
 
 
-def test_normalize_collapses_whitespace():
-    assert normalize_message("  assert   a\n\n== b  ") == "assert a == b"
+def test_first_line_only_by_default():
+    msg = "\n  TimeoutError: took 5s\nTraceback line 1\n"
+    assert normalize_failure_message(msg) == "TimeoutError: took <NUM>s"
 
 
-@pytest.mark.parametrize("message", [None, "", "   \n\t"])
-def test_normalize_empty_messages(message):
-    assert normalize_message(message) == EMPTY_MESSAGE_PLACEHOLDER
+def test_full_message_mode_collapses_whitespace():
+    msg = "Error\n   at line 12"
+    assert normalize_failure_message(msg, first_line_only=False) == "Error at line <N>"
 
 
-def test_signature_is_stable_for_equivalent_messages():
-    first = signature_for("Timeout after 30s at 0xdead")
-    second = signature_for("Timeout after 31s at 0xbeef")
-    assert first == second
-    assert len(first) == 12
+def test_signature_is_stable_across_volatile_details():
+    a = compute_signature("ConnectionError: port 5432 refused at 0xdeadbeef")
+    b = compute_signature("ConnectionError: port 6543 refused at 0xcafebabe")
+    assert a == b
+    assert len(a) == 12
 
 
-@pytest.mark.parametrize("length", [0, 41, -3])
-def test_signature_rejects_invalid_length(length):
-    with pytest.raises(ValueError):
-        signature_for("boom", length=length)
-
-
-def test_group_failures_orders_by_frequency_and_dedupes_tests():
+def test_group_failures_orders_by_occurrences():
     failures = [
-        ("tests/test_b.py::test_x", "Timeout after 3s"),
-        ("tests/test_a.py::test_y", "Timeout after 5s"),
-        ("tests/test_b.py::test_x", "Timeout after 9s"),
-        ("tests/test_c.py::test_z", "KeyError: 'user'"),
+        ("test_a", "TimeoutError: 3s"),
+        ("test_b", "TimeoutError: 9s"),
+        ("test_a", "TimeoutError: 1s"),
+        ("test_c", "KeyError: 'x'"),
     ]
-
     groups = group_failures(failures)
-
     assert len(groups) == 2
     top = groups[0]
+    assert isinstance(top, FailureGroup)
     assert top.occurrences == 3
-    assert top.sample_message == "Timeout after <n>s"
-    assert top.test_ids == ["tests/test_a.py::test_y", "tests/test_b.py::test_x"]
-    assert top.unique_tests == 2
-    assert groups[1].test_ids == ["tests/test_c.py::test_z"]
+    assert top.test_ids == ["test_a", "test_b"]
+    assert top.distinct_tests == 2
+    assert groups[1].test_ids == ["test_c"]
 
 
-def test_group_failures_empty_input():
+def test_group_failures_empty():
     assert group_failures([]) == []
+
+
+def test_format_groups_limits_output():
+    failures = [(f"t{i}", f"Error kind {chr(97 + i)}") for i in range(4)]
+    text = format_groups(group_failures(failures), limit=2)
+    assert text.count("\n") == 2
+    assert "and 2 more signature(s)" in text
+
+
+def test_format_groups_empty():
+    assert format_groups([]) == "No failure signatures recorded."

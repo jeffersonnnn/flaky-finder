@@ -1,130 +1,111 @@
-"""Group test failures by a normalized "signature".
+"""Group failure messages into stable signatures across runs.
 
-Flaky tests often fail with messages that differ only in volatile details
-such as memory addresses, timestamps, temporary paths or random IDs.
-Normalizing those details lets us cluster failures that share a root cause
-and report e.g. "3 tests failed with the same connection timeout".
+A flaky test often fails with messages that differ only in run-specific
+details: object addresses, temporary directories, UUIDs, or timings.
+Normalizing those details lets us tell whether a test fails the *same way*
+every time or in several distinct ways.
 """
-
 from __future__ import annotations
 
 import hashlib
 import re
-from dataclasses import dataclass, field
-from typing import Iterable, List, Pattern, Sequence, Tuple
+from dataclasses import dataclass
+from typing import Dict, Iterable, List, Optional
 
-__all__ = [
-    "FailureGroup",
-    "normalize_failure_message",
-    "compute_signature",
-    "group_failures",
-]
+EMPTY_SIGNATURE_TEXT = "<no message>"
+MAX_NORMALIZED_LENGTH = 500
 
-SIGNATURE_LENGTH = 12
-
-# Order matters: specific patterns must run before the generic number rule,
-# otherwise digits inside UUIDs/timestamps would be rewritten first.
-_NORMALIZERS: Tuple[Tuple[Pattern[str], str], ...] = (
-    (
-        re.compile(
-            r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
-            re.IGNORECASE,
-        ),
-        "<UUID>",
-    ),
-    (re.compile(r"\b0x[0-9a-fA-F]+\b"), "<ADDR>"),
-    (
-        re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?"),
-        "<TIMESTAMP>",
-    ),
-    # Strip directory prefixes but keep the file name, which is meaningful.
-    (re.compile(r"(?:[A-Za-z]:)?[\\/](?:[\w.-]+[\\/])+"), ""),
-    (re.compile(r"\bline \d+\b"), "line <N>"),
-    (re.compile(r"(?<![\w<])\d+(?:\.\d+)?(?![\w>])"), "<NUM>"),
-    (re.compile(r"\s+"), " "),
+# pytest's tmp_path / tmpdir fixtures create directories such as
+#   /tmp/pytest-of-alice/pytest-12/test_write0/
+# where the session counter and the per-test suffix change every run.
+# Windows paths use backslashes, so accept either separator.
+_PYTEST_TMP_RE = re.compile(
+    r"pytest-of-[^\\/\s'\"]+[\\/]pytest-\d+"
+    r"(?:[\\/](?P<name>[\w.-]*?)\d+(?=[\\/\s'\":,)]|$))?"
 )
+_UUID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+# Previously only lowercase hex digits were matched, so reprs such as
+# "<Foo at 0x7F3A2B>" produced a new signature on every run.
+_HEX_ADDR_RE = re.compile(r"0[xX][0-9a-fA-F]+")
+_DURATION_RE = re.compile(
+    r"\b\d+(?:\.\d+)?\s*(?:ms|msec|s|sec|secs|seconds)\b"
+)
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+def _replace_pytest_tmp(match: "re.Match[str]") -> str:
+    base = "pytest-of-<user>/pytest-<N>"
+    name = match.group("name")
+    if name is None:
+        return base
+    return f"{base}/{name}<N>"
+
+
+def normalize_message(message: Optional[str]) -> str:
+    """Strip run-specific noise from a failure message.
+
+    ``None`` and whitespace-only messages (JUnit ``<failure/>`` elements with
+    no ``message`` attribute) normalize to a fixed placeholder instead of
+    raising, so they still group together.
+    """
+    if message is None:
+        return EMPTY_SIGNATURE_TEXT
+    text = message.strip()
+    if not text:
+        return EMPTY_SIGNATURE_TEXT
+
+    # Order matters: paths may contain digits and hex-looking segments, so
+    # collapse them before the more generic substitutions run.
+    text = _PYTEST_TMP_RE.sub(_replace_pytest_tmp, text)
+    text = _UUID_RE.sub("<UUID>", text)
+    text = _HEX_ADDR_RE.sub("0x<ADDR>", text)
+    text = _DURATION_RE.sub("<DURATION>", text)
+    text = _WHITESPACE_RE.sub(" ", text)
+
+    if len(text) > MAX_NORMALIZED_LENGTH:
+        text = text[:MAX_NORMALIZED_LENGTH]
+    return text
+
+
+def signature_for(message: Optional[str]) -> str:
+    """Return a short, stable hash identifying the normalized message."""
+    normalized = normalize_message(message)
+    digest = hashlib.sha1(normalized.encode("utf-8")).hexdigest()
+    return digest[:12]
 
 
 @dataclass
-class FailureGroup:
-    """A cluster of failures sharing the same normalized message."""
-
+class FailureSignature:
     signature: str
-    normalized_message: str
-    test_ids: List[str] = field(default_factory=list)
-    occurrences: int = 0
-
-    @property
-    def distinct_tests(self) -> int:
-        return len(self.test_ids)
-
-    def add(self, test_id: str) -> None:
-        self.occurrences += 1
-        if test_id not in self.test_ids:
-            self.test_ids.append(test_id)
+    normalized: str
+    example: str
+    count: int = 0
 
 
-def _first_meaningful_line(message: str) -> str:
-    for line in message.splitlines():
-        stripped = line.strip()
-        if stripped:
-            return stripped
-    return ""
+def group_failures(messages: Iterable[Optional[str]]) -> List[FailureSignature]:
+    """Group raw failure messages by signature, most frequent first.
 
-
-def normalize_failure_message(message: str | None, *, first_line_only: bool = True) -> str:
-    """Return ``message`` with volatile details replaced by placeholders."""
-    if not message:
-        return ""
-    text = _first_meaningful_line(message) if first_line_only else message
-    for pattern, replacement in _NORMALIZERS:
-        text = pattern.sub(replacement, text)
-    return text.strip()
-
-
-def compute_signature(message: str | None, *, first_line_only: bool = True) -> str:
-    """Return a short, stable hash identifying the normalized message."""
-    normalized = normalize_failure_message(message, first_line_only=first_line_only)
-    digest = hashlib.sha1(normalized.encode("utf-8")).hexdigest()
-    return digest[:SIGNATURE_LENGTH]
-
-
-def group_failures(
-    failures: Iterable[Tuple[str, str | None]],
-    *,
-    first_line_only: bool = True,
-) -> List[FailureGroup]:
-    """Cluster ``(test_id, message)`` pairs by failure signature.
-
-    Groups are ordered by occurrence count (descending), then by number of
-    distinct tests, then by signature so the output is deterministic.
+    Ties are broken by first appearance so output is deterministic.
     """
-    groups: dict[str, FailureGroup] = {}
-    for test_id, message in failures:
-        normalized = normalize_failure_message(message, first_line_only=first_line_only)
-        signature = hashlib.sha1(normalized.encode("utf-8")).hexdigest()[:SIGNATURE_LENGTH]
-        group = groups.get(signature)
-        if group is None:
-            group = groups[signature] = FailureGroup(signature, normalized)
-        group.add(test_id)
+    groups: Dict[str, FailureSignature] = {}
+    order: Dict[str, int] = {}
+    for message in messages:
+        normalized = normalize_message(message)
+        sig = signature_for(message)
+        entry = groups.get(sig)
+        if entry is None:
+            example = message.strip() if message and message.strip() else EMPTY_SIGNATURE_TEXT
+            entry = FailureSignature(signature=sig, normalized=normalized, example=example)
+            groups[sig] = entry
+            order[sig] = len(order)
+        entry.count += 1
 
-    return sorted(
-        groups.values(),
-        key=lambda g: (-g.occurrences, -g.distinct_tests, g.signature),
-    )
+    return sorted(groups.values(), key=lambda g: (-g.count, order[g.signature]))
 
 
-def format_groups(groups: Sequence[FailureGroup], limit: int = 10) -> str:
-    """Render groups as a compact plain-text block for reports."""
-    if not groups:
-        return "No failure signatures recorded."
-    lines = []
-    for group in groups[:limit]:
-        lines.append(
-            f"[{group.signature}] x{group.occurrences} "
-            f"({group.distinct_tests} test(s)): {group.normalized_message or '<empty>'}"
-        )
-    remaining = len(groups) - limit
-    if remaining > 0:
-        lines.append(f"... and {remaining} more signature(s)")
-    return "\n".join(lines)
+def is_consistent_failure(messages: Iterable[Optional[str]]) -> bool:
+    """True when every failure shares a single signature."""
+    return len(group_failures(messages)) <= 1

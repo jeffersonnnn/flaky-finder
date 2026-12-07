@@ -1,126 +1,145 @@
-"""Flakiness scoring for aggregated pytest outcomes.
+"""Flakiness scoring for tests observed across multiple pytest runs.
 
-The scoring pipeline has three small, independent steps:
+Scoring happens in two clearly separated steps:
 
-1. ``aggregate_outcomes`` merges per-run outcome mappings into a per-test
-   history of outcomes.
-2. ``score_tests`` turns that history into ``TestScore`` records.
-3. ``rank_tests`` orders the records from most to least unstable.
+1. **Tallying**: every run's per-test outcomes are folded into an
+   :class:`OutcomeTally` per test node id.
+2. **Scoring**: each tally is converted into a :class:`TestScore` whose
+   ``score`` reflects how unstable the test is.
 
-Each step is a pure function, which keeps them easy to test and lets the
-reporting and gating modules reuse them without re-running pytest.
+The score is ``2 * min(passed, failed) / (passed + failed)``. It is ``0.0``
+for tests that always pass or always fail and ``1.0`` for a test that passes
+exactly half of the time. Skipped runs are tracked but never affect the score.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Dict, Iterable, List, Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import Any, Dict, Iterable, List, Mapping
 
-PASSED = "passed"
-FAILED = "failed"
-ERROR = "error"
-SKIPPED = "skipped"
-
-# Outcomes that count as a failing execution of a test.
-FAILING_OUTCOMES = frozenset({FAILED, ERROR})
+PASS_OUTCOMES = frozenset({"passed"})
+FAIL_OUTCOMES = frozenset({"failed", "error"})
+SKIP_OUTCOMES = frozenset({"skipped"})
 
 
-def flakiness_score(passed: int, failed: int) -> float:
-    """Return a score in ``[0.0, 1.0]`` describing how unstable a test is.
+def _normalize_outcome(outcome: Any) -> str:
+    """Return a lowercase outcome string from a string or result-like object."""
+    value = getattr(outcome, "outcome", outcome)
+    if value is None:
+        return ""
+    return str(value).strip().lower()
 
-    A test that always passes or always fails is deterministic and scores
-    ``0.0``. A test that passes exactly half of the time scores ``1.0``.
-    Skipped executions are not considered and should be excluded by callers.
-    """
-    if passed < 0 or failed < 0:
-        raise ValueError("pass and fail counts must be non-negative")
-    total = passed + failed
-    if total == 0 or passed == 0 or failed == 0:
-        return 0.0
-    return round(2.0 * min(passed, failed) / total, 4)
+
+@dataclass(frozen=True)
+class OutcomeTally:
+    """Immutable count of outcomes observed for a single test."""
+
+    passed: int = 0
+    failed: int = 0
+    skipped: int = 0
+
+    @property
+    def executed(self) -> int:
+        """Number of runs in which the test actually executed."""
+        return self.passed + self.failed
+
+    @property
+    def total(self) -> int:
+        """Number of runs in which the test was seen at all."""
+        return self.executed + self.skipped
+
+    def add(self, outcome: Any) -> "OutcomeTally":
+        """Return a new tally including ``outcome``.
+
+        Unknown outcomes are ignored so that new JUnit states do not
+        silently skew the score.
+        """
+        name = _normalize_outcome(outcome)
+        if name in PASS_OUTCOMES:
+            return replace(self, passed=self.passed + 1)
+        if name in FAIL_OUTCOMES:
+            return replace(self, failed=self.failed + 1)
+        if name in SKIP_OUTCOMES:
+            return replace(self, skipped=self.skipped + 1)
+        return self
 
 
 @dataclass(frozen=True)
 class TestScore:
-    """Aggregated statistics and flakiness score for a single test."""
+    """Flakiness score for a single test node id."""
 
     __test__ = False  # prevent pytest from collecting this class
 
-    test_id: str
-    passed: int = 0
-    failed: int = 0
-    skipped: int = 0
+    nodeid: str
+    passed: int
+    failed: int
+    skipped: int
+    score: float
 
     @property
     def runs(self) -> int:
         return self.passed + self.failed + self.skipped
 
     @property
-    def executed(self) -> int:
-        return self.passed + self.failed
+    def is_flaky(self) -> bool:
+        return self.score > 0.0
 
     @property
     def pass_rate(self) -> float:
-        if self.executed == 0:
-            return 0.0
-        return round(self.passed / self.executed, 4)
-
-    @property
-    def score(self) -> float:
-        return flakiness_score(self.passed, self.failed)
-
-    @property
-    def is_flaky(self) -> bool:
-        return self.passed > 0 and self.failed > 0
-
-    def to_dict(self) -> Dict[str, object]:
-        return {
-            "test_id": self.test_id,
-            "passed": self.passed,
-            "failed": self.failed,
-            "skipped": self.skipped,
-            "runs": self.runs,
-            "pass_rate": self.pass_rate,
-            "score": self.score,
-            "flaky": self.is_flaky,
-        }
+        executed = self.passed + self.failed
+        return self.passed / executed if executed else 0.0
 
 
-def aggregate_outcomes(
-    runs: Iterable[Mapping[str, str]],
-) -> Dict[str, List[str]]:
-    """Merge per-run ``{test_id: outcome}`` mappings into outcome histories."""
-    history: Dict[str, List[str]] = {}
+def flakiness_score(passed: int, failed: int) -> float:
+    """Compute the flakiness score from pass and fail counts."""
+    if passed < 0 or failed < 0:
+        raise ValueError("passed and failed counts must be non-negative")
+    executed = passed + failed
+    if executed == 0 or passed == 0 or failed == 0:
+        return 0.0
+    return round(2 * min(passed, failed) / executed, 4)
+
+
+def tally_outcomes(runs: Iterable[Mapping[str, Any]]) -> Dict[str, OutcomeTally]:
+    """Fold per-run ``{nodeid: outcome}`` mappings into tallies per test."""
+    tallies: Dict[str, OutcomeTally] = {}
     for run in runs:
-        for test_id, outcome in run.items():
-            history.setdefault(test_id, []).append(outcome)
-    return history
+        for nodeid, outcome in run.items():
+            tallies[nodeid] = tallies.get(nodeid, OutcomeTally()).add(outcome)
+    return tallies
 
 
-def _score_one(test_id: str, outcomes: Sequence[str]) -> TestScore:
-    passed = failed = skipped = 0
-    for outcome in outcomes:
-        if outcome == PASSED:
-            passed += 1
-        elif outcome in FAILING_OUTCOMES:
-            failed += 1
-        elif outcome == SKIPPED:
-            skipped += 1
-        else:
-            raise ValueError(f"unknown outcome {outcome!r} for {test_id}")
-    return TestScore(test_id, passed=passed, failed=failed, skipped=skipped)
+def score_tally(nodeid: str, tally: OutcomeTally) -> TestScore:
+    """Convert a single tally into a :class:`TestScore`."""
+    return TestScore(
+        nodeid=nodeid,
+        passed=tally.passed,
+        failed=tally.failed,
+        skipped=tally.skipped,
+        score=flakiness_score(tally.passed, tally.failed),
+    )
 
 
-def score_tests(history: Mapping[str, Sequence[str]]) -> List[TestScore]:
-    """Build a ``TestScore`` for every test in ``history``."""
-    return [_score_one(test_id, outcomes) for test_id, outcomes in history.items()]
+def rank_scores(scores: Iterable[TestScore]) -> List[TestScore]:
+    """Order scores from most to least unstable, deterministically."""
+    return sorted(scores, key=lambda s: (-s.score, -s.failed, s.nodeid))
 
 
-def rank_tests(scores: Iterable[TestScore]) -> List[TestScore]:
-    """Sort scores from most to least unstable, with deterministic ties."""
-    return sorted(scores, key=lambda s: (-s.score, -s.failed, s.test_id))
+def score_tests(runs: Iterable[Mapping[str, Any]]) -> List[TestScore]:
+    """Tally outcomes across ``runs`` and return ranked :class:`TestScore` objects."""
+    tallies = tally_outcomes(runs)
+    return rank_scores(score_tally(nodeid, tally) for nodeid, tally in tallies.items())
 
 
-def flaky_only(scores: Iterable[TestScore]) -> List[TestScore]:
-    """Return only the scores that represent genuinely flaky tests."""
-    return [s for s in scores if s.is_flaky]
+__all__ = [
+    "FAIL_OUTCOMES",
+    "PASS_OUTCOMES",
+    "SKIP_OUTCOMES",
+    "OutcomeTally",
+    "TestScore",
+    "flakiness_score",
+    "rank_scores",
+    "score_tally",
+    "score_tests",
+    "tally_outcomes",
+]

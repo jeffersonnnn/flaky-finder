@@ -1,70 +1,77 @@
 import pytest
 
-from text_table import ELLIPSIS, format_percent, format_table, truncate
+from text_table import ELLIPSIS, render_table
 
 
-def test_format_percent_rounds_and_clamps():
-    assert format_percent(0.4251) == "42.5%"
-    assert format_percent(1.7) == "100.0%"
-    assert format_percent(-0.2) == "0.0%"
-    assert format_percent(0.5, digits=0) == "50%"
+def test_header_and_separator_lines():
+    output = render_table(["test", "status"], [["test_a", "flaky"]])
+    lines = output.splitlines()
+    assert lines[0] == "test    status"
+    assert lines[1] == "------  ------"
 
 
-def test_format_percent_rejects_negative_digits():
+def test_numeric_columns_are_right_aligned():
+    output = render_table(["test", "score"], [["a", 0.5], ["long_name", 1]])
+    lines = output.splitlines()
+    assert lines[0] == "test".ljust(9) + "  " + "score"
+    assert lines[2] == "a".ljust(9) + "  " + "0.50".rjust(5)
+    assert lines[3] == "long_name" + "  " + "1".rjust(5)
+
+
+def test_booleans_are_not_treated_as_numeric():
+    output = render_table(["flag", "name"], [[True, "x"], [False, "y"]])
+    lines = output.splitlines()
+    assert lines[2].startswith("True ")
+    assert lines[3].startswith("False")
+
+
+def test_no_trailing_whitespace():
+    output = render_table(["name", "note"], [["a", "short"], ["b", "much longer note"]])
+    for line in output.splitlines():
+        assert line == line.rstrip()
+
+
+def test_long_cells_are_truncated_with_ellipsis():
+    output = render_table(["name"], [["abcdefgh"]], max_width=5)
+    lines = output.splitlines()
+    assert lines[2] == "abcd" + ELLIPSIS
+    assert lines[1] == "-----"
+
+
+def test_invalid_max_width_raises():
     with pytest.raises(ValueError):
-        format_percent(0.5, digits=-1)
+        render_table(["name"], [["a"]], max_width=0)
 
 
-def test_truncate_leaves_short_text_alone():
-    assert truncate("abc", 3) == "abc"
-
-
-def test_truncate_adds_ellipsis():
-    assert truncate("abcdef", 4) == "abc" + ELLIPSIS
-    assert truncate("abcdef", 1) == ELLIPSIS
-
-
-def test_truncate_rejects_zero_width():
-    with pytest.raises(ValueError):
-        truncate("abc", 0)
-
-
-def test_format_table_aligns_columns():
-    table = format_table(
-        ["test", "score"],
-        [["test_a", "5.0%"], ["test_long_name", "50.0%"]],
-        align="<>",
-    )
-    assert table.splitlines() == [
-        "test            score",
-        "--------------  -----",
-        "test_a           5.0%",
-        "test_long_name  50.0%",
-    ]
-
-
-def test_format_table_strips_trailing_whitespace():
-    table = format_table(["name", "x"], [["a", ""]])
-    assert all(line == line.rstrip() for line in table.splitlines())
-
-
-def test_format_table_truncates_with_max_width():
-    table = format_table(["test"], [["tests/test_mod.py::test_x"]], max_width=8)
-    assert table.splitlines()[-1] == "tests/t" + ELLIPSIS
-
-
-def test_format_table_validates_row_length():
+def test_mismatched_row_length_raises():
     with pytest.raises(ValueError, match="row 0"):
-        format_table(["a", "b"], [["only-one"]])
+        render_table(["a", "b"], [["only-one"]])
 
 
-def test_format_table_validates_alignment():
-    with pytest.raises(ValueError):
-        format_table(["a", "b"], [], align="<")
-    with pytest.raises(ValueError):
-        format_table(["a"], [], align="?")
+def test_explicit_alignment_overrides_inference():
+    output = render_table(["n"], [[1], [100]], align=["left"])
+    lines = output.splitlines()
+    assert lines[2] == "1"
+    assert lines[3] == "100"
 
 
-def test_format_table_requires_columns():
-    with pytest.raises(ValueError):
-        format_table([], [])
+def test_invalid_alignment_raises():
+    with pytest.raises(ValueError, match="invalid alignment"):
+        render_table(["n"], [[1]], align=["center"])
+
+
+def test_alignment_length_mismatch_raises():
+    with pytest.raises(ValueError, match="align has"):
+        render_table(["a", "b"], [[1, 2]], align=["left"])
+
+
+def test_empty_rows_render_header_only():
+    output = render_table(["test", "score"], [])
+    assert output.splitlines() == ["test  score", "----  -----"]
+
+
+def test_none_cells_render_blank():
+    output = render_table(["test", "score"], [["a", None], ["b", 0.25]])
+    lines = output.splitlines()
+    assert lines[2] == "a"
+    assert lines[3] == "b" + "   " + "  " + "0.25".rjust(5)

@@ -1,115 +1,101 @@
-"""Minimal plain-text table rendering for flaky-finder reports.
+"""Minimal fixed-width text table rendering for plain-text reports.
 
-The table renderer is intentionally dependency-free so that the plain-text
-report stays readable in CI logs without pulling in a formatting library.
+The plain-text reporter builds rows from per-test statistics, and some
+columns (failure signature, last error) are optional. Previously a row with
+fewer cells than there were headers raised ``IndexError`` while computing
+column widths, ``None`` values were rendered literally as ``"None"``, and
+multi-line failure messages broke the table layout. This module normalizes
+every row before measuring so the output is always rectangular.
 """
 
 from __future__ import annotations
 
 from typing import Any, Iterable, List, Optional, Sequence
 
-__all__ = ["render_table", "ELLIPSIS", "COLUMN_GAP"]
-
-ELLIPSIS = "\u2026"
-COLUMN_GAP = "  "
-
-_VALID_ALIGNMENTS = ("left", "right")
+LEFT = "<"
+RIGHT = ">"
+_VALID_ALIGN = {LEFT, RIGHT}
 
 
-def _stringify(value: Any) -> str:
-    """Convert a cell value to its display string."""
+def _cell_to_str(value: Any) -> str:
+    """Convert a cell value to a single-line string."""
     if value is None:
         return ""
+    if isinstance(value, bool):
+        return "yes" if value else "no"
     if isinstance(value, float):
         return f"{value:.2f}"
-    return str(value)
+    text = str(value)
+    # Collapse embedded newlines/tabs so a multi-line traceback snippet does
+    # not split a logical row across several physical lines.
+    return " ".join(text.replace("\t", " ").split())
 
 
-def _is_numeric(value: Any) -> bool:
-    """Return True for ints and floats, excluding booleans."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+def _normalize_rows(
+    rows: Iterable[Sequence[Any]], width: int
+) -> List[List[str]]:
+    normalized: List[List[str]] = []
+    for index, row in enumerate(rows):
+        cells = [_cell_to_str(value) for value in row]
+        if len(cells) > width:
+            raise ValueError(
+                f"row {index} has {len(cells)} cells but only {width} headers"
+            )
+        cells.extend([""] * (width - len(cells)))
+        normalized.append(cells)
+    return normalized
 
 
-def _truncate(text: str, width: Optional[int]) -> str:
-    """Shorten ``text`` to ``width`` characters, marking the cut with an ellipsis."""
-    if width is None or len(text) <= width:
-        return text
-    if width <= 1:
-        return text[:width]
-    return text[: width - 1] + ELLIPSIS
-
-
-def _infer_alignment(rows: List[List[Any]], column: int) -> str:
-    """Right-align a column when every non-empty cell holds a number."""
-    values = [row[column] for row in rows if row[column] is not None]
-    if values and all(_is_numeric(value) for value in values):
-        return "right"
-    return "left"
+def _resolve_align(align: Optional[Sequence[str]], width: int) -> List[str]:
+    if align is None:
+        return [LEFT] * width
+    resolved = list(align)
+    for value in resolved:
+        if value not in _VALID_ALIGN:
+            raise ValueError(f"invalid alignment {value!r}; use '<' or '>'")
+    if len(resolved) > width:
+        raise ValueError("more alignment specifiers than columns")
+    resolved.extend([LEFT] * (width - len(resolved)))
+    return resolved
 
 
 def render_table(
-    headers: Sequence[Any],
+    headers: Sequence[str],
     rows: Iterable[Sequence[Any]],
-    *,
-    max_width: Optional[int] = None,
     align: Optional[Sequence[str]] = None,
+    padding: int = 2,
 ) -> str:
-    """Render ``rows`` under ``headers`` as an aligned plain-text table.
+    """Render ``headers`` and ``rows`` as a fixed-width text table.
 
-    Args:
-        headers: Column titles.
-        rows: Row values; each row must have one value per header.
-        max_width: Optional per-cell character limit. Longer cells are
-            truncated and suffixed with an ellipsis.
-        align: Optional explicit alignment per column (``"left"`` or
-            ``"right"``). When omitted, numeric columns are right-aligned
-            and everything else is left-aligned.
-
-    Returns:
-        The rendered table without trailing whitespace on any line.
+    Rows shorter than ``headers`` are padded with empty cells. Rows longer
+    than ``headers`` raise ``ValueError`` because the extra data would be
+    silently dropped otherwise.
     """
-    if max_width is not None and max_width < 1:
-        raise ValueError("max_width must be a positive integer")
+    if padding < 0:
+        raise ValueError("padding must be non-negative")
+    header_cells = [_cell_to_str(h) for h in headers]
+    width = len(header_cells)
+    if width == 0:
+        return ""
 
-    header_cells = [str(header) for header in headers]
-    column_count = len(header_cells)
-    raw_rows = [list(row) for row in rows]
+    body = _normalize_rows(rows, width)
+    alignment = _resolve_align(align, width)
 
-    for index, row in enumerate(raw_rows):
-        if len(row) != column_count:
-            raise ValueError(
-                f"row {index} has {len(row)} cells, expected {column_count}"
-            )
+    col_widths = [len(h) for h in header_cells]
+    for cells in body:
+        for i, cell in enumerate(cells):
+            if len(cell) > col_widths[i]:
+                col_widths[i] = len(cell)
 
-    if align is None:
-        alignments = [_infer_alignment(raw_rows, col) for col in range(column_count)]
-    else:
-        alignments = list(align)
-        if len(alignments) != column_count:
-            raise ValueError(
-                f"align has {len(alignments)} entries, expected {column_count}"
-            )
-        for value in alignments:
-            if value not in _VALID_ALIGNMENTS:
-                raise ValueError(f"invalid alignment {value!r}")
+    gap = " " * padding
 
-    header_cells = [_truncate(cell, max_width) for cell in header_cells]
-    body = [
-        [_truncate(_stringify(value), max_width) for value in row] for row in raw_rows
-    ]
+    def fmt(cells: Sequence[str]) -> str:
+        parts = [
+            f"{cell:{alignment[i]}{col_widths[i]}}" for i, cell in enumerate(cells)
+        ]
+        return gap.join(parts).rstrip()
 
-    widths = [
-        max([len(header_cells[col])] + [len(row[col]) for row in body])
-        for col in range(column_count)
-    ]
-
-    def format_row(cells: Sequence[str]) -> str:
-        parts = []
-        for cell, width, alignment in zip(cells, widths, alignments):
-            parts.append(cell.rjust(width) if alignment == "right" else cell.ljust(width))
-        return COLUMN_GAP.join(parts).rstrip()
-
-    separator = COLUMN_GAP.join("-" * width for width in widths)
-    lines = [format_row(header_cells), separator]
-    lines.extend(format_row(row) for row in body)
+    separator = gap.join("-" * w for w in col_widths)
+    lines = [fmt(header_cells), separator]
+    lines.extend(fmt(cells) for cells in body)
     return "\n".join(lines)
